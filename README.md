@@ -45,10 +45,11 @@ QQ 里不能在“发送文件”的同一条消息里再 @Bot。实际操作方
 
 ## 功能
 
-- 引用带图片/文档的消息并 `@Bot` 时，自动 OCR 后注入当前 LLM 请求；
-- 支持先发附件、再引用后 @Bot 提问（默认 600 秒内复用最近结果）；
-- `/ocr`：识别当前消息或引用消息中的附件；
-- 按文件哈希缓存，避免同一附件反复调用；
+- **文档默认自动 OCR**：PDF/Word/PPT 等附件随消息/引用出现即识别并注入；
+- **图片仅「引用 + @Bot」自动 OCR**（私聊为引用图片）：直接发的图片/表情不会自动调用；GIF 与小于阈值（默认 32 KB / 短边 120 px）的小图自动跳过；
+- `/ocr`：手动识别当前消息或引用消息中的附件（不受上述自动范围限制）；
+- 支持先发附件、再引用后 @Bot 提问（默认 600 秒内复用最近结果，按会话缓存有上限）；
+- 按文件哈希缓存成功结果；确定性失败（无文字/4xx）短时负缓存，避免重复付费；网络/超时/5xx/429 不缓存，下次仍会重试；
 - OCR 内容标记为临时资料，不写入长期对话历史；
 - 未配置 `api_key` 时自动复用 AstrBot 已配置的 DeepSeek Key。
 
@@ -58,7 +59,13 @@ QQ 里不能在“发送文件”的同一条消息里再 @Bot。实际操作方
 
 ```text
 enable                 启用插件
-auto_inject            自动识别并注入
+auto_inject            自动识别并注入（总开关）
+auto_inject_documents  文档类附件自动 OCR（默认开）
+auto_inject_images     引用+@ 的图片自动 OCR（默认开）
+image_min_kb           自动 OCR 图片的最小体积 KB（默认 32）
+image_min_side         自动 OCR 图片的最小短边 px（默认 120）
+negative_cache_seconds 失败结果负缓存秒数（默认 600，0 关闭）
+max_last_sessions      最近结果会话缓存上限（默认 128）
 reuse_seconds          最近结果复用时间
 purpose                text_recognition / rich_layout_recognition
 max_files_per_message  单条消息最多几个附件

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+from collections import OrderedDict
 import json
 import mimetypes
 import os
@@ -32,9 +33,14 @@ try:
 except Exception:  # pragma: no cover - AstrBot 正常运行环境自带
     aiohttp = None  # type: ignore[assignment]
 
+try:
+    from PIL import Image as PILImage
+except Exception:  # pragma: no cover - 缺 Pillow 时只按体积过滤小图
+    PILImage = None  # type: ignore[assignment]
+
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, filter
-from astrbot.api.message_components import File, Image, Reply
+from astrbot.api.message_components import At, File, Image, Reply
 from astrbot.api.star import Context, Star
 
 try:  # AstrBot 4.2x
@@ -43,7 +49,7 @@ except Exception:  # pragma: no cover - 老版本兜底
     TextPart = None  # type: ignore[assignment]
 
 
-VERSION = "0.1.1"
+VERSION = "0.1.2"
 LOG_PREFIX = "[DeepSeekOCR]"
 
 # 这些纯文本格式交给 text_file_reader 更合适；OCR 主要处理版面/图片类文件。
@@ -70,6 +76,7 @@ class Attachment:
     path: str
     name: str
     kind: str  # image | file
+    from_quote: bool = False
 
 
 class OcrError(RuntimeError):
@@ -81,7 +88,8 @@ class DeepSeekOcrPlugin(Star):
         super().__init__(context)
         self._config = config
         self._cache: dict[str, tuple[float, OcrDoc]] = {}
-        self._last: dict[str, tuple[float, list[OcrDoc], int]] = {}
+        self._negative: dict[str, tuple[float, str]] = {}
+        self._last: OrderedDict[str, tuple[float, list[OcrDoc], int]] = OrderedDict()
         logger.info(f"{LOG_PREFIX} 插件 v{VERSION} 已加载")
 
     # ---------------------------- 配置 ---------------------------- #
@@ -175,15 +183,16 @@ class DeepSeekOcrPlugin(Star):
 
     @staticmethod
     def _iter_components(event: AstrMessageEvent):
+        """依次产出 (组件, 是否来自被引用消息)。"""
         try:
             components = event.get_messages() or []
         except Exception:
             components = []
         for component in components:
-            yield component
+            yield component, False
             if isinstance(component, Reply):
                 for sub in getattr(component, "chain", None) or []:
-                    yield sub
+                    yield sub, True
 
     async def _collect_attachments(
         self, event: AstrMessageEvent
@@ -193,7 +202,7 @@ class DeepSeekOcrPlugin(Star):
         errors: list[str] = []
         seen_paths: set[str] = set()
 
-        for component in self._iter_components(event):
+        for component, from_quote in self._iter_components(event):
             if len(attachments) >= max_files:
                 break
             try:
@@ -226,7 +235,9 @@ class DeepSeekOcrPlugin(Star):
             seen_paths.add(resolved)
             if not name:
                 name = os.path.basename(resolved) or "附件"
-            attachments.append(Attachment(path=resolved, name=name, kind=kind))
+            attachments.append(
+                Attachment(path=resolved, name=name, kind=kind, from_quote=from_quote)
+            )
 
         return attachments, errors
 
@@ -257,7 +268,7 @@ class DeepSeekOcrPlugin(Star):
                 self._cache.pop(old_key, None)
         self._cache[key] = (time.time(), doc)
 
-    async def _request_ocr(self, attachment: Attachment) -> OcrDoc:
+    async def _request_ocr(self, attachment: Attachment, *, cache_key: str = "") -> OcrDoc:
         if aiohttp is None:
             raise OcrError("aiohttp 不可用")
         key = self._api_key()
@@ -265,7 +276,10 @@ class DeepSeekOcrPlugin(Star):
             raise OcrError("未配置 DeepSeek API Key")
 
         max_mb = self._int("max_file_mb", 100, minimum=1)
-        size = os.path.getsize(attachment.path)
+        try:
+            size = await asyncio.to_thread(os.path.getsize, attachment.path)
+        except OSError as exc:
+            raise OcrError(f"读取文件失败：{exc}") from exc
         if size > max_mb * 1024 * 1024:
             raise OcrError(f"文件超过 {max_mb} MiB 上限")
 
@@ -273,8 +287,9 @@ class DeepSeekOcrPlugin(Star):
         timeout_seconds = self._int("request_timeout", 180, minimum=10)
         content_type = mimetypes.guess_type(attachment.name)[0] or "application/octet-stream"
 
-        # aiohttp 的 FormData 需要文件在请求期间保持打开
-        handle = open(attachment.path, "rb")
+        # aiohttp 的 FormData 需要文件在请求期间保持打开；
+        # open 也放到线程里，避免大文件/慢盘阻塞事件循环。
+        handle = await asyncio.to_thread(open, attachment.path, "rb")
         try:
             form = aiohttp.FormData()
             form.add_field("purpose", purpose)
@@ -331,21 +346,149 @@ class DeepSeekOcrPlugin(Star):
             purpose=purpose,
             truncated=truncated,
         )
-        self._cache_put(self._sha256(attachment.path), doc)
+        self._cache_put(
+            cache_key or await asyncio.to_thread(self._sha256, attachment.path), doc
+        )
         logger.info(
             f"{LOG_PREFIX} 识别完成：{attachment.name}（{doc.pages} 页，{len(doc.text)} 字符）"
         )
         return doc
 
+    def _negative_get(self, key: str) -> str | None:
+        item = self._negative.get(key)
+        if not item:
+            return None
+        created, message = item
+        ttl = self._int("negative_cache_seconds", 600, minimum=0)
+        if ttl <= 0 or time.time() - created > ttl:
+            self._negative.pop(key, None)
+            return None
+        return message
+
+    def _negative_put(self, key: str, message: str) -> None:
+        ttl = self._int("negative_cache_seconds", 600, minimum=0)
+        if ttl <= 0:
+            return
+        if len(self._negative) > 64:
+            oldest = sorted(self._negative.items(), key=lambda item: item[1][0])[:16]
+            for old_key, _ in oldest:
+                self._negative.pop(old_key, None)
+        self._negative[key] = (time.time(), str(message)[:300])
+
+    @staticmethod
+    def _should_negative_cache(message: str) -> bool:
+        """只缓存确定性失败；网络/超时/5xx/429 仍允许下次重试。"""
+        text = str(message or "")
+        if text.startswith(("OCR 没有识别出文字", "文件超过")):
+            return True
+        if text.startswith("HTTP "):
+            code = text[5:8].strip()
+            if code.isdigit() and 400 <= int(code) < 500 and int(code) not in (408, 429):
+                return True
+        return False
+
     async def _recognize(self, attachment: Attachment) -> OcrDoc:
         try:
-            cache_key = self._sha256(attachment.path)
+            cache_key = await asyncio.to_thread(self._sha256, attachment.path)
         except OSError as exc:
             raise OcrError(f"读取文件失败：{exc}") from exc
         cached = self._cache_get(cache_key)
         if cached is not None:
             return cached
-        return await self._request_ocr(attachment)
+        negative = self._negative_get(cache_key)
+        if negative is not None:
+            raise OcrError(negative)
+        try:
+            return await self._request_ocr(attachment, cache_key=cache_key)
+        except OcrError as exc:
+            if self._should_negative_cache(str(exc)):
+                self._negative_put(cache_key, str(exc))
+            raise
+
+    # ---------------------------- 自动 OCR 范围 ---------------------------- #
+
+    def _mentions_bot(self, event: AstrMessageEvent) -> bool:
+        """当前消息是否显式 @ 了 Bot。"""
+        try:
+            self_id = str(event.get_self_id() or "").strip()
+        except Exception:
+            self_id = ""
+        if not self_id:
+            return False
+        try:
+            for component in event.get_messages() or []:
+                if isinstance(component, At) and str(getattr(component, "qq", "") or "").strip() == self_id:
+                    return True
+        except Exception:
+            pass
+        return False
+
+    async def _image_large_enough(self, attachment: Attachment) -> bool:
+        """跳过 GIF / 小图（表情包等），避免为低信息图片付费 OCR。"""
+        ext = os.path.splitext(attachment.name or attachment.path)[1].lower()
+        if ext == ".gif":
+            return False
+        try:
+            size = await asyncio.to_thread(os.path.getsize, attachment.path)
+        except OSError:
+            return False
+        min_kb = self._int("image_min_kb", 32, minimum=0)
+        if min_kb and size < min_kb * 1024:
+            return False
+        min_side = self._int("image_min_side", 120, minimum=0)
+        if min_side and PILImage is not None:
+            def _dims() -> tuple[int, int]:
+                with PILImage.open(attachment.path) as image:
+                    return int(image.width), int(image.height)
+
+            try:
+                width, height = await asyncio.to_thread(_dims)
+            except Exception:
+                return False
+            if min(width, height) < min_side:
+                return False
+        elif min_side and size < 8 * 1024:
+            return False
+        return True
+
+    async def _select_auto_attachments(
+        self, event: AstrMessageEvent, attachments: list[Attachment]
+    ) -> list[Attachment]:
+        """自动 OCR 的收窄规则。
+
+        - 文档（PDF/Word/PPT 等）默认自动识别；
+        - 图片只在「来自被引用消息 + 当前消息 @Bot（私聊为引用图片）」时自动识别；
+        - GIF 与小于阈值的小图一律跳过；手动 /ocr 不受这些规则限制。
+        """
+        docs_on = self._bool("auto_inject_documents", True)
+        images_on = self._bool("auto_inject_images", True)
+        is_private = event.is_private_chat()
+        at_bot = self._mentions_bot(event)
+        selected: list[Attachment] = []
+        for attachment in attachments:
+            if attachment.kind != "image":
+                if docs_on:
+                    selected.append(attachment)
+                continue
+            if not images_on or not attachment.from_quote:
+                continue
+            if not (is_private or at_bot):
+                continue
+            if not await self._image_large_enough(attachment):
+                continue
+            selected.append(attachment)
+        return selected
+
+    def _remember_last(self, umo: str, docs: list[OcrDoc]) -> None:
+        limit = self._int("max_last_sessions", 128, minimum=1)
+        while self._last and (
+            len(self._last) >= limit and umo not in self._last
+        ):
+            self._last.popitem(last=False)
+        self._last[umo] = (time.time(), docs, 0)
+        self._last.move_to_end(umo)
+        while len(self._last) > limit:
+            self._last.popitem(last=False)
 
     # ---------------------------- 渲染注入 ---------------------------- #
 
@@ -411,14 +554,15 @@ class DeepSeekOcrPlugin(Star):
         errors.extend(attach_errors)
 
         if attachments:
-            for attachment in attachments:
+            selected = await self._select_auto_attachments(event, attachments)
+            for attachment in selected:
                 try:
                     docs.append(await self._recognize(attachment))
                 except Exception as exc:
                     logger.warning(f"{LOG_PREFIX} OCR 失败 {attachment.name}: {exc}")
                     errors.append(f"{attachment.name}：{exc}")
             if docs:
-                self._last[umo] = (time.time(), docs, 0)
+                self._remember_last(umo, docs)
         else:
             last = self._last.get(umo)
             reuse_seconds = self._int("reuse_seconds", 600, minimum=0)
@@ -427,6 +571,7 @@ class DeepSeekOcrPlugin(Star):
                 if time.time() - created <= reuse_seconds and used < 3:
                     docs = last_docs
                     self._last[umo] = (created, last_docs, used + 1)
+                    self._last.move_to_end(umo)
 
         if docs:
             self._inject(req, self._render_docs(docs))
@@ -488,4 +633,5 @@ class DeepSeekOcrPlugin(Star):
 
     async def terminate(self) -> None:
         self._cache.clear()
+        self._negative.clear()
         self._last.clear()

@@ -16,10 +16,46 @@
     "default": true
   },
   "auto_inject": {
-    "description": "自动识别并注入引用消息附件",
+    "description": "自动识别并注入附件",
     "type": "bool",
-    "hint": "QQ 里无法在同一条消息里既发文件又 @Bot。打开后，引用带图片/文件的消息并 @Bot 时会先 OCR，再把文字作为临时资料交给模型；关闭后只保留 /ocr 手动识别",
+    "hint": "总开关。打开后，文档类附件默认自动 OCR；图片仅当来自被引用消息且当前消息 @Bot（私聊为引用图片）时自动 OCR，GIF/小图跳过；关闭后只保留 /ocr 手动识别",
     "default": true
+  },
+  "auto_inject_documents": {
+    "description": "自动 OCR 文档附件",
+    "type": "bool",
+    "hint": "PDF/Word/PPT 等文档类附件自动识别。关闭后文档也需手动 /ocr",
+    "default": true
+  },
+  "auto_inject_images": {
+    "description": "自动 OCR 引用+@ 的图片",
+    "type": "bool",
+    "hint": "仅当图片来自被引用消息、且当前消息 @Bot（私聊为引用图片）时自动识别；直接发的图片不会自动 OCR。关闭后图片只能 /ocr",
+    "default": true
+  },
+  "image_min_kb": {
+    "description": "自动 OCR 图片的最小体积（KB）",
+    "type": "int",
+    "hint": "小于该体积的图片（表情包、小图标等）自动跳过；0 表示不按体积过滤",
+    "default": 32
+  },
+  "image_min_side": {
+    "description": "自动 OCR 图片的最小短边（像素）",
+    "type": "int",
+    "hint": "短边小于该值的图片自动跳过；0 表示不按尺寸过滤",
+    "default": 120
+  },
+  "negative_cache_seconds": {
+    "description": "失败结果负缓存（秒）",
+    "type": "int",
+    "hint": "同一文件确定性失败（如没有识别出文字、4xx）后，在该时间内不再重复请求；网络/超时/5xx/429 不缓存。0 表示关闭",
+    "default": 600
+  },
+  "max_last_sessions": {
+    "description": "最近 OCR 结果缓存的会话数上限",
+    "type": "int",
+    "hint": "按会话缓存最近一次结果用于 reuse_seconds 复用；超过上限淘汰最久未用的会话",
+    "default": 128
   },
   "reuse_seconds": {
     "description": "最近 OCR 结果复用时间（秒）",
