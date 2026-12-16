@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.3 (2026-12-17)
+
+- 适配 AstrBot 4.30.5 官方插件间服务（`context.service`）：新增 `initialize()` 发布 `ocr-read` 服务（`last_ocr` / `recognize_file`）及类型存根。
+
 ## 0.1.2 (2026-12-15)
 
 收窄自动 OCR 触发面、把文件 I/O 移出事件循环、增加负缓存与会话缓存上限。

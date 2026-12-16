@@ -43,13 +43,60 @@ from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.message_components import At, File, Image, Reply
 from astrbot.api.star import Context, Star
 
+try:
+    from .service_compat import provide_services
+    from .service_protocol import OcrReadService
+except ImportError:  # pragma: no cover
+    from service_compat import provide_services  # type: ignore[no-redef]
+    from service_protocol import OcrReadService  # type: ignore[no-redef]
+
+
+class _OcrReadServiceImpl:
+    def __init__(self, plugin: "DeepSeekOcrPlugin") -> None:
+        self._plugin = plugin
+
+    async def last_ocr(self, umo: str) -> list[dict[str, Any]]:
+        entry = self._plugin._last.get(str(umo or ""))
+        if not entry:
+            return []
+        _ts, docs, _idx = entry
+        out: list[dict[str, Any]] = []
+        for doc in docs:
+            out.append(
+                {
+                    "name": doc.attachment.name,
+                    "kind": doc.attachment.kind,
+                    "text": doc.text,
+                    "error": doc.error,
+                    "truncated": doc.truncated,
+                }
+            )
+        return out
+
+    async def recognize_file(
+        self, file_path: str, *, purpose: str = ""
+    ) -> dict[str, Any]:
+        p = Path(str(file_path or "").strip())
+        if not p.is_file():
+            return {"ok": False, "error": f"文件不存在: {p}", "text": ""}
+        att = Attachment(name=p.name, kind="image", path=str(p))
+        doc = await self._plugin._recognize(att)
+        return {
+            "ok": not bool(doc.error),
+            "name": doc.attachment.name,
+            "text": doc.text,
+            "error": doc.error,
+            "truncated": doc.truncated,
+            "purpose": str(purpose or ""),
+        }
+
 try:  # AstrBot 4.2x
     from astrbot.core.agent.message import TextPart
 except Exception:  # pragma: no cover - 老版本兜底
     TextPart = None  # type: ignore[assignment]
 
 
-VERSION = "0.1.2"
+VERSION = "0.1.3"
 LOG_PREFIX = "[DeepSeekOCR]"
 
 # 这些纯文本格式交给 text_file_reader 更合适；OCR 主要处理版面/图片类文件。
@@ -91,6 +138,10 @@ class DeepSeekOcrPlugin(Star):
         self._negative: dict[str, tuple[float, str]] = {}
         self._last: OrderedDict[str, tuple[float, list[OcrDoc], int]] = OrderedDict()
         logger.info(f"{LOG_PREFIX} 插件 v{VERSION} 已加载")
+
+    async def initialize(self) -> None:
+        """发布 ocr-read 官方服务。"""
+        provide_services(self.context, (OcrReadService, _OcrReadServiceImpl(self)))
 
     # ---------------------------- 配置 ---------------------------- #
 

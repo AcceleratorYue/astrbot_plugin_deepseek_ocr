@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import sys
 import tempfile
@@ -171,6 +172,28 @@ class DeepSeekOcrOfflineTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("umo:5", plugin._last)
         plugin._remember_last("umo:3", [doc])
         self.assertIn("umo:3", plugin._last)
+
+
+    def test_ocr_service(self) -> None:
+        from astrbot.core.star.plugin_service import PluginServiceRegistry
+        from astrbot.core.star.star import StarMetadata
+        from astrbot.core.utils.plugin_scope import plugin_scope
+
+        reg = PluginServiceRegistry()
+        meta = StarMetadata(author="AcceleratorYue", name="astrbot_plugin_deepseek_ocr", version=ocr.VERSION)
+
+        class FakeCtx:
+            service = reg
+
+        async def run():
+            plugin = ocr.DeepSeekOcrPlugin(FakeCtx(), {})
+            with plugin_scope(meta.plugin_id), reg._lifecycle(meta):
+                await plugin.initialize()
+            h = await reg.require("acceleratoryue/astrbot_plugin_deepseek_ocr", "ocr-read", timeout=0)
+            self.assertEqual(await h.last_ocr("none"), [])
+            await plugin.terminate()
+
+        asyncio.run(run())
 
 
 if __name__ == "__main__":
