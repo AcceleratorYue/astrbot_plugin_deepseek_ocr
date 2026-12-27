@@ -1,3 +1,6 @@
+> **⚠️ 已归档并入套件**：DeepSeek OCR（识别与官方服务 `ocr-read`）已并入 [`astrbot_plugin_better_qq_chat` v0.6.0+](https://github.com/AcceleratorYue/astrbot_plugin_better_qq_chat/releases)。
+> 本仓库不再单独维护，保留历史版本供参考。
+
 # DeepSeek OCR · `astrbot_plugin_deepseek_ocr`
 
 > AstrBot 插件 · 版本 `0.1.1` · 作者 AcceleratorYue · MIT License  
